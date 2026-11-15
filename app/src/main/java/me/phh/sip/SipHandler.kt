@@ -182,6 +182,10 @@ class SipHandler(val ctxt: Context) {
         return mapOf("call-id" to listOf(callId))
     }
     private var registerCounter = 1
+    // The last REGISTER and where it went, to send it again as is over UDP
+    private var lastRegister: Pair<ByteArray, OutputStream>? = null
+    // Delay before connecting again after a registration got no reply
+    private var reconnectDelayMs = 30000L
     private var registerHeaders =
         """
         From: <sip:$publicUser>
@@ -428,10 +432,14 @@ class SipHandler(val ctxt: Context) {
                 plainSocket.gReader().parseMessage()
             } else {
                 // In some IMS servers, in UDP send mode, message might come back to plainSocket or to serverSocketUdp
-                if (select(listOf(serverSocketUdp.getChannel(), plainSocket.getChannel())) == 0)
-                    serverSocketUdp.gReader().parseMessage()
-                else
-                    plainSocket.gReader().parseMessage()
+                when (waitUdpReply(listOf(serverSocketUdp.getChannel(), plainSocket.getChannel()))) {
+                    0 -> serverSocketUdp.gReader().parseMessage()
+                    1 -> plainSocket.gReader().parseMessage()
+                    else -> {
+                        reconnectLater("No reply to the initial REGISTER")
+                        return
+                    }
+                }
 
             }
         Rlog.d(TAG, "Received $plainRegReply")
@@ -536,9 +544,11 @@ class SipHandler(val ctxt: Context) {
             else socket.gReader()
         // The network may already send requests (MESSAGE...) while we wait for the reply,
         // skip them, they are retransmitted once we listen
+        val regChannel = if (socket is SipConnectionUdp) serverSocketUdp.getChannel() else null
         val regReader = object {
             fun parseMessage(): SipMessage? {
                 for (i in 0 until 8) {
+                    if (regChannel != null && waitUdpReply(listOf(regChannel)) < 0) return null
                     val m = regStream.parseMessage()
                     if (m !is SipRequest) return m
                     Rlog.d(TAG, "Ignoring ${m.firstLine} while registering")
@@ -562,8 +572,13 @@ class SipHandler(val ctxt: Context) {
                 Rlog.w(TAG, "No new challenge after the unregister: $challenge")
         }
         register()
-        val regReply = regReader.parseMessage()!!
+        val regReply = regReader.parseMessage()
         Rlog.d(TAG, "Received $regReply")
+        if (regReply == null) {
+            reconnectLater("No reply to the REGISTER")
+            return
+        }
+        reconnectDelayMs = 30000L
 
         if (regReply !is SipResponse || regReply.statusCode != 200) {
             Rlog.w(TAG, "Could not connect, aborting SIP")
@@ -694,8 +709,9 @@ class SipHandler(val ctxt: Context) {
                             try {
                                 connect()
                             } catch (t: Throwable) {
-                                // e.g. the network went away while registering
+                                // e.g. the network went away while registering, or a send failed
                                 Rlog.e(TAG, "Failed to connect to the IMS network", t)
+                                reconnectLater("Could not register")
                             }
                         }
                     } else if (_network != network) {
@@ -807,8 +823,56 @@ class SipHandler(val ctxt: Context) {
                     (if (pani != null) mapOf("p-access-network-info" to listOf(pani)) else emptyMap())
             ) // route present on all calls except this
         Rlog.d(TAG, "Sending $msg")
-        synchronized(writer) { writer.write(msg.toByteArray()) }
+        val bytes = msg.toByteArray()
+        lastRegister = bytes to writer
+        synchronized(writer) { writer.write(bytes) }
         registerCounter += 1
+    }
+
+    private fun resendRegister() {
+        val (bytes, writer) = lastRegister ?: return
+        synchronized(writer) { writer.write(bytes) }
+    }
+
+    // RFC 3261 17.1.1.2: over UDP, send the request again with the timer doubling from T1
+    // up to T2 until Timer F fires. One lost REGISTER or reply blocked the registration for
+    // ever before. Returns the index of the readable channel, or -1 if nothing came.
+    private fun waitUdpReply(channels: List<java.nio.channels.SelectableChannel>): Int {
+        var timeout = 500L
+        var waited = 0L
+        while (waited < 32000L) {
+            val i = select(channels, timeout)
+            if (i >= 0) return i
+            waited += timeout
+            Rlog.w(TAG, "No reply to the REGISTER after ${waited}ms, sending it again")
+            resendRegister()
+            timeout = minOf(timeout * 2, 4000L)
+        }
+        return -1
+    }
+
+    // Give up this attempt: close what it opened and start again from scratch later
+    private fun reconnectLater(why: String) {
+        Rlog.w(TAG, "$why, connecting again in ${reconnectDelayMs / 1000}s")
+        for (c in listOf(
+                { plainSocket.close() }, { socket.close() },
+                { serverSocket.serverSocket.close() }, { serverSocketUdp.socket.close() },
+                { ipsecSettings.clientSpiC.close() }, { ipsecSettings.clientSpiS.close() },
+                { ipsecSettings.serverSpiC?.close() }, { ipsecSettings.serverSpiS?.close() })) {
+            try { c() } catch (t: Throwable) { }
+        }
+        imsFailureCallback?.invoke()
+        val delay = reconnectDelayMs
+        reconnectDelayMs = minOf(reconnectDelayMs * 2, 300000L)
+        thread {
+            Thread.sleep(delay)
+            try {
+                connect()
+            } catch (t: Throwable) {
+                Rlog.e(TAG, "Failed to connect to the IMS network", t)
+                reconnectLater("Could not register")
+            }
+        }
     }
 
     fun registerCallback(response: SipResponse): Boolean {
