@@ -5,6 +5,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.SystemProperties
 import android.telephony.Rlog
 
 /*
@@ -18,6 +19,16 @@ class SpeechPlayer(private val format: AmrFormat, private val gain: Float) {
     private val track: AudioTrack
     private val silence = ByteArray(frameBytes)
     private var framesWritten = 0
+    // The last second played, for played(), and where that is
+    private val history = ByteArray(format.sampleRate * 2)
+    private var historyPos = -1
+    private var resyncs = 0
+    // Time from the track to the speaker and back through the microphone, less some margin:
+    // the echo canceller takes long to find a delay of hundreds of ms by itself
+    private val echoDelay = SystemProperties.getInt("persist.vendor.ims.echo_delay", 0)
+        .coerceIn(0, 500) * format.sampleRate / 1000
+    private var released = false
+    private val lock = Object()
     private val info = MediaCodec.BufferInfo()
 
     private var lastLog = 0L
@@ -93,15 +104,44 @@ class SpeechPlayer(private val format: AmrFormat, private val gain: Float) {
             Rlog.w(TAG, "AudioTrack write error $written")
             return false
         }
-        framesWritten += written / 2
+        synchronized(lock) {
+            for (i in 0 until written)
+                history[(framesWritten * 2 + i) % history.size] = pcm[i]
+            framesWritten += written / 2
+        }
         return true
+    }
+
+    /*
+     * The sound that went out of the track since the last call, as long as out. It follows
+     * the position of the track, so that its delay to the echo in the microphone is constant.
+     */
+    fun played(out: ByteArray) = synchronized(lock) {
+        val frames = out.size / 2
+        if (released) {
+            out.fill(0)
+            return@synchronized
+        }
+        val head = track.playbackHeadPosition
+        if (historyPos < 0 || Math.abs(head - (historyPos + frames)) > RESYNC_FRAMES * format.samplesPerFrame) {
+            historyPos = maxOf(0, head - frames)
+            resyncs++
+        }
+        for (i in 0 until frames) {
+            val pos = historyPos + i - echoDelay
+            val known = pos in 0 until framesWritten
+            val index = if (known) pos * 2 % history.size else 0
+            out[2 * i] = if (known) history[index] else 0
+            out[2 * i + 1] = if (known) history[index + 1] else 0
+        }
+        historyPos += frames
     }
 
     private fun log() {
         val now = System.currentTimeMillis()
         if (now - lastLog < 1000) return
         Rlog.d(TAG, "Audio RX: speech packets $packets, decoded $decoded, dropped $dropped, " +
-            "silent frames $filled, peak $peak, underruns ${track.underrunCount}")
+            "silent frames $filled, peak $peak, underruns ${track.underrunCount}, resyncs $resyncs")
         lastLog = now
         packets = 0
         decoded = 0
@@ -111,6 +151,7 @@ class SpeechPlayer(private val format: AmrFormat, private val gain: Float) {
     }
 
     fun release() {
+        synchronized(lock) { released = true }
         track.stop()
         track.release()
         decoder.stop()
@@ -123,5 +164,7 @@ class SpeechPlayer(private val format: AmrFormat, private val gain: Float) {
         // In frames of 20ms: the size of the track, and what keepRunning() leaves in it
         private const val TRACK_FRAMES = 8
         private const val KEEP_FRAMES = 3
+        // How far played() may be from the track before it follows it again
+        private const val RESYNC_FRAMES = 5
     }
 }

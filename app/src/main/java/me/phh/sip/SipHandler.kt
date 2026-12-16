@@ -19,7 +19,6 @@ import android.telephony.TelephonyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import me.phh.ims.Rnnoise
 import java.io.*
 import java.net.*
 import java.util.concurrent.Executor
@@ -1149,40 +1148,39 @@ a=sendrecv
                 sequenceNumber++
             }
 
-            val rnnNoise = Rnnoise()
-
             // DANGER: Don't open the mic before the user acknowledged opening the call!
 
+            val frameBytes = format.samplesPerFrame * 2
             val minBufferSize = AudioRecord.getMinBufferSize(format.sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val audioRecord = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, format.sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBufferSize)
+            val audioRecord = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, format.sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minBufferSize, 8 * frameBytes))
+            val echoCanceller = EchoCanceller(format.sampleRate)
 
             audioRecord.startRecording()
 
             var firstPacket = true
 
-            val bufferSize = ((minBufferSize + (rnnNoise.getFrameSize() - 1 )) / rnnNoise.getFrameSize()).toInt() * rnnNoise.getFrameSize()
-            val buffer = ByteArray(bufferSize)
-            val bufferPostRnnoise = ByteArray(bufferSize)
+            val buffer = ByteArray(frameBytes)
+            val played = ByteArray(frameBytes)
             var txLastLog = 0L
             var txMicPeak = 0
-            var txRnnPeak = 0
+            var txOutPeak = 0
             var txPackets = 0
             while (true) {
                 if (callStopped.get()) break
                 val nRead = audioRecord.read(buffer,0, buffer.size)
-                // Convert buffer from ByteArray to ShortArray
-                // rnnoise is a 48kHz model and returns silence on this 8kHz or 16kHz stream, feed the mic as is
-                System.arraycopy(buffer, 0, bufferPostRnnoise, 0, buffer.size)
                 if (nRead > 0) {
                     txMicPeak = maxOf(txMicPeak, pcmPeak(buffer, nRead))
-                    txRnnPeak = maxOf(txRnnPeak, pcmPeak(bufferPostRnnoise, nRead))
+                    speechPlayer?.played(played) ?: played.fill(0)
+                    echoCanceller.process(buffer, played, nRead)
+                    txOutPeak = maxOf(txOutPeak, pcmPeak(buffer, nRead))
                 }
                 val txNow = System.currentTimeMillis()
                 if (txNow - txLastLog >= 1000) {
-                    Rlog.d(TAG, "Audio TX: read $nRead, mic peak $txMicPeak, after rnnoise $txRnnPeak, rtp sent $txPackets")
+                    Rlog.d(TAG, "Audio TX: read $nRead, mic peak $txMicPeak, without echo $txOutPeak, rtp sent $txPackets")
                     txLastLog = txNow
                     txMicPeak = 0
-                    txRnnPeak = 0
+                    txOutPeak = 0
                     txPackets = 0
                 }
 
@@ -1193,7 +1191,7 @@ a=sendrecv
                     val inBuf = encoder.getInputBuffer(inBufIdx)!!
                     inBuf.clear()
                     val inLen = minOf(inBuf.remaining(), nRead - inOff)
-                    inBuf.put(bufferPostRnnoise, inOff, inLen)
+                    inBuf.put(buffer, inOff, inLen)
 
                     // Fake timestamp but it is not appearing in the output stream anyway
                     encoder.queueInputBuffer(inBufIdx, 0, inLen, System.nanoTime() / 1000, 0)
@@ -1245,6 +1243,7 @@ a=sendrecv
             }
             audioRecord.stop()
             audioRecord.release()
+            echoCanceller.close()
             encoder.stop()
             encoder.release()
         }
@@ -1915,6 +1914,9 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
         }
     }
 
+    // What plays during a call, the encoding thread takes its echo out of the microphone
+    @Volatile private var speechPlayer: SpeechPlayer? = null
+
     fun callDecodeThread() {
         // Receiving thread
         thread {
@@ -1932,6 +1934,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
             val format = currentCall!!.format
             Rlog.d(TAG, "Receiving ${format.name}, gain $rxGain")
             val player = SpeechPlayer(format, rxGain)
+            speechPlayer = player
             val rtpSocket = currentCall!!.rtpSocket
             // Nothing comes while the remote is silent, wake up to keep the playback running
             rtpSocket.soTimeout = 20
@@ -1949,6 +1952,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                     format.unpack(dgramBuf, 12, dgram.length, currentCall!!.octetAligned)?.let { player.play(it) }
                 player.keepRunning()
             }
+            speechPlayer = null
             player.release()
         }
     }
