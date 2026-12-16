@@ -1928,89 +1928,28 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                 }
                 if (callStopped.get()) return@thread
             }
-            val format = currentCall!!.format
-            val minBufferSize = AudioTrack.getMinBufferSize(format.sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val audioTrack = AudioTrack(AudioManager.STREAM_VOICE_CALL, format.sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT, minBufferSize, AudioTrack.MODE_STREAM)
-            audioTrack.play()
-            var rxLastLog = 0L
             val rxGain = android.os.SystemProperties.get("persist.vendor.ims.rx_gain", "2.0").toFloatOrNull() ?: 1.0f
-            Rlog.d(TAG, "Audio RX gain $rxGain")
-            var rxPackets = 0
-            var rxDecoded = 0
-            var rxNoOutput = 0
-            var rxPeak = 0
+            val format = currentCall!!.format
+            Rlog.d(TAG, "Receiving ${format.name}, gain $rxGain")
+            val player = SpeechPlayer(format, rxGain)
+            val rtpSocket = currentCall!!.rtpSocket
+            // Nothing comes while the remote is silent, wake up to keep the playback running
+            rtpSocket.soTimeout = 20
+            val dgramBuf = ByteArray(2048)
 
-            val decoder = MediaCodec.createDecoderByType(format.mime)
-            val mediaFormat = MediaFormat.createAudioFormat(format.mime, format.sampleRate, 1)
-            decoder.configure(mediaFormat, null, null, 0)
-            decoder.start()
-
-            while(true) {
-                if(callStopped.get()) break
-                val dgramBuf = ByteArray(2048)
+            while (!callStopped.get()) {
                 val dgram = DatagramPacket(dgramBuf, dgramBuf.size)
-                currentCall!!.rtpSocket.receive(dgram)
+                val received = try {
+                    rtpSocket.receive(dgram)
+                    true
+                } catch (e: java.net.SocketTimeoutException) { false }
 
-                // Check RTP payload type
-                val pt = dgramBuf[1].toUByte().toInt() and 0x7f
-                Rlog.d(TAG, "Received RTP data is length ${dgram.length} pt is $pt")
-
-                // DTMF of the remote is not speech
-                if (pt == currentCall!!.dtmfTrack) continue
-
-                // Skips the comfort noise and empty frames
-                val data = format.unpack(dgramBuf, 12, dgram.length, currentCall!!.octetAligned) ?: continue
-
-                val inBufIndex = decoder.dequeueInputBuffer(-1)
-                //Rlog.d(TAG, "Got decoding input buffer $inBufIndex")
-                val inBuf = decoder.getInputBuffer(inBufIndex)!!
-                inBuf.clear()
-                inBuf.put(data)
-                decoder.queueInputBuffer(inBufIndex, 0, data.size, 0, 0)
-
-                //TODO: Support DTX (comfort noise frames that don't repeat)
-                //TODO: Can we receive multiple outs per in?
-                val outBufInfo = MediaCodec.BufferInfo()
-                val outBufIndex = decoder.dequeueOutputBuffer(outBufInfo, 0)
-                //Rlog.d(TAG, "Got decoding output buffer $outBufIndex")
-                if (outBufIndex >= 0) {
-                    val outBuf = decoder.getOutputBuffer(outBufIndex)!!
-                    val pcm = ByteArray(outBufInfo.size)
-                    outBuf.duplicate().get(pcm)
-                    rxPeak = maxOf(rxPeak, pcmPeak(pcm, pcm.size))
-                    rxDecoded += outBufInfo.size
-                    // App playback does not get the voice RX gain of the modem path, add it here
-                    if (rxGain != 1.0f) {
-                        var i = 0
-                        while (i + 1 < pcm.size) {
-                            val v = ((pcm[i].toInt() and 0xff) or (pcm[i + 1].toInt() shl 8)).toShort().toInt()
-                            val g = (v * rxGain).toInt().coerceIn(-32768, 32767)
-                            pcm[i] = (g and 0xff).toByte()
-                            pcm[i + 1] = ((g shr 8) and 0xff).toByte()
-                            i += 2
-                        }
-                    }
-                    val written = audioTrack.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
-                    if (written < 0) Rlog.w(TAG, "AudioTrack write error $written")
-                    decoder.releaseOutputBuffer(outBufIndex, false)
-                } else {
-                    rxNoOutput++
-                }
-                rxPackets++
-                val rxNow = System.currentTimeMillis()
-                if (rxNow - rxLastLog >= 1000) {
-                    Rlog.d(TAG, "Audio RX: speech packets $rxPackets, decoded bytes $rxDecoded, no output $rxNoOutput, peak $rxPeak, track state ${audioTrack.playState}")
-                    rxLastLog = rxNow
-                    rxPackets = 0
-                    rxDecoded = 0
-                    rxNoOutput = 0
-                    rxPeak = 0
-                }
+                // Anything else than speech (DTMF, comfort noise) is not played
+                if (received && (dgramBuf[1].toInt() and 0x7f) == currentCall!!.amrTrack)
+                    format.unpack(dgramBuf, 12, dgram.length, currentCall!!.octetAligned)?.let { player.play(it) }
+                player.keepRunning()
             }
-            audioTrack.stop()
-            audioTrack.release()
-            decoder.stop()
-            decoder.release()
+            player.release()
         }
     }
 
