@@ -259,7 +259,7 @@ class SipHandler(val ctxt: Context) {
     private val cbLock = ReentrantLock()
     private var requestCallbacks: Map<SipMethod, ((SipRequest) -> Int)> = mapOf()
     private var responseCallbacks: Map<String, ((SipResponse) -> Boolean)> = mapOf()
-    private var imsReady = false
+    @Volatile private var imsReady = false
     var imsReadyCallback: (() -> Unit)? = null
     var imsFailureCallback: (() -> Unit)? = null
     var onSmsReceived: ((Int, String, ByteArray) -> Unit)? = null
@@ -826,6 +826,12 @@ class SipHandler(val ctxt: Context) {
         lastRegister = bytes to writer
         synchronized(writer) { writer.write(bytes) }
         registerCounter += 1
+    }
+
+    // Nothing to refresh, and no socket to send on, before the first registration
+    fun refreshRegistration() {
+        if (imsReady) register()
+        else Rlog.d(TAG, "Not registered yet, nothing to refresh")
     }
 
     private fun resendRegister() {

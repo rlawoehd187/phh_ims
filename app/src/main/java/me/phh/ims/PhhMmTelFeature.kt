@@ -2,8 +2,11 @@
 package me.phh.ims
 
 import android.os.Bundle
+import android.os.Looper
 import android.os.Message
 import android.telephony.Rlog
+import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 import android.telephony.ims.ImsCallProfile
 import android.telephony.ims.ImsCallSessionListener
 import android.telephony.ims.ImsReasonInfo
@@ -33,7 +36,9 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
     @Volatile var outgoingListener: ImsCallSessionListener? = null
     @Volatile var outgoingProfile: ImsCallProfile? = null
     @Volatile var outgoingEstablished = false
-    lateinit var sipHandler: SipHandler
+    // Null until there is a SIM to register with
+    @Volatile var sipHandler: SipHandler? = null
+    private var simListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
 
     override fun createCallProfile(callSessionType: Int, callType: Int): ImsCallProfile {
         Rlog.d(TAG, "$slotId createCallProfile $callSessionType $callType")
@@ -68,7 +73,14 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                 outgoingListener = mListener
                 outgoingProfile = profile
                 outgoingEstablished = false
-                sipHandler.call(callee)
+                val handler = sipHandler
+                if (handler == null) {
+                    outgoingListener = null
+                    mListener.callSessionInitiatedFailed(
+                        ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED, 0, "No SIM"))
+                    return
+                }
+                handler.call(callee)
             }
 
             override fun getState(): Int {
@@ -85,12 +97,12 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
             }
 
             override fun sendDtmf(c: Char, result: android.os.Message?) {
-                sipHandler.queueDtmf(c)
+                sipHandler?.queueDtmf(c)
                 result?.sendToTarget()
             }
 
             override fun startDtmf(c: Char) {
-                sipHandler.queueDtmf(c)
+                sipHandler?.queueDtmf(c)
             }
 
             override fun stopDtmf() {
@@ -100,7 +112,7 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                 Rlog.d(TAG, "Terminating call with reason $reason")
                 val established = outgoingEstablished
                 outgoingListener = null
-                sipHandler.terminateCall()
+                sipHandler?.terminateCall()
                 // A call that never started is a failed start for the framework,
                 // otherwise it keeps it as the pending outgoing call
                 if (established)
@@ -139,22 +151,49 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
 
     override fun onFeatureReady() {
         Rlog.d(TAG, "$slotId onFeatureReady")
-        if(this::sipHandler.isInitialized) return
+        startSip()
+    }
+
+    private fun simReady(imsService: PhhImsService): Boolean {
+        val sm = imsService.getSystemService(SubscriptionManager::class.java)
+        val tm = imsService.getSystemService(TelephonyManager::class.java)
+        return !sm.activeSubscriptionInfoList.isNullOrEmpty() &&
+            (tm.simOperator?.length ?: 0) >= 5 && !tm.subscriberId.isNullOrEmpty()
+    }
+
+    @Synchronized
+    private fun startSip() {
+        if (sipHandler != null) return
+
+        val imsService = PhhImsService.Companion.instance!!
+        val sm = imsService.getSystemService(SubscriptionManager::class.java)
+        if (!simReady(imsService)) {
+            if (simListener == null) {
+                Rlog.d(TAG, "$slotId no SIM, waiting for one")
+                val listener = object : SubscriptionManager.OnSubscriptionsChangedListener(Looper.getMainLooper()) {
+                    override fun onSubscriptionsChanged() = startSip()
+                }
+                simListener = listener
+                sm.addOnSubscriptionsChangedListener(listener.handlerExecutor, listener)
+            }
+            return
+        }
+        simListener?.let { sm.removeOnSubscriptionsChangedListener(it) }
+        simListener = null
 
         // call onRegistering first then
         // register SIP here and call onRegistered after .. register.
-        val imsService = PhhImsService.Companion.instance!!
-        sipHandler = SipHandler(imsService)
-        sipHandler.imsFailureCallback = { imsService.getRegistration(slotId).onDeregistered(null) }
-        sipHandler.imsReadyCallback = {
+        val handler = SipHandler(imsService)
+        handler.imsFailureCallback = { imsService.getRegistration(slotId).onDeregistered(null) }
+        handler.imsReadyCallback = {
             imsService.getRegistration(slotId).onRegistered(REGISTRATION_TECH_LTE)
         }
-        imsSms.sipHandler = sipHandler
-        sipHandler.onSmsReceived = imsSms::onSmsReceived
-        sipHandler.onSmsStatusReportReceived = imsSms::onSmsStatusReportReceived
+        imsSms.sipHandler = handler
+        handler.onSmsReceived = imsSms::onSmsReceived
+        handler.onSmsStatusReportReceived = imsSms::onSmsStatusReportReceived
 
         var callListener: ImsCallSessionListener? = null
-        sipHandler.onIncomingCall = { handle: Object, from: String, extras: Map<String, String> -> 
+        handler.onIncomingCall = { handle: Object, from: String, extras: Map<String, String> -> 
             val callProfile = ImsCallProfile(ImsCallProfile.SERVICE_TYPE_NORMAL, ImsCallProfile.CALL_TYPE_VOICE,
                 Bundle(),
                 ImsStreamMediaProfile(
@@ -207,7 +246,7 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
 
                 override fun accept(callType: Int, profile: ImsStreamMediaProfile) {
                     Rlog.d(TAG, "Accepting call with profile $profile")
-                    sipHandler.acceptCall()
+                    handler.acceptCall()
                     mState = State.ESTABLISHED
                     callListener?.callSessionInitiated(callProfile)
                 }
@@ -217,42 +256,42 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                 }
 
                 override fun reject(reason: Int) {
-                    sipHandler.rejectCall()
+                    handler.rejectCall()
                     Rlog.d(TAG, "Rejecting call $reason")
                 }
 
                 override fun sendDtmf(c: Char, result: android.os.Message?) {
-                    sipHandler.queueDtmf(c)
+                    handler.queueDtmf(c)
                     result?.sendToTarget()
                 }
 
                 override fun startDtmf(c: Char) {
-                    sipHandler.queueDtmf(c)
+                    handler.queueDtmf(c)
                 }
 
                 override fun stopDtmf() {
                 }
 
                 override fun terminate(reason: Int) {
-                    sipHandler.terminateCall()
+                    handler.terminateCall()
                     Rlog.d(TAG, "Terminating call")
                 }
 
             }, Bundle())
         }
-        sipHandler.onOutgoingProgress = {
+        handler.onOutgoingProgress = {
             Rlog.d(TAG, "Outgoing call progressing")
             outgoingListener?.callSessionProgressing(ImsStreamMediaProfile(
                 ImsStreamMediaProfile.AUDIO_QUALITY_AMR, ImsStreamMediaProfile.DIRECTION_SEND_RECEIVE,
                 ImsStreamMediaProfile.VIDEO_QUALITY_NONE, ImsStreamMediaProfile.DIRECTION_INVALID,
                 ImsStreamMediaProfile.RTT_MODE_DISABLED))
         }
-        sipHandler.onOutgoingStarted = {
+        handler.onOutgoingStarted = {
             Rlog.d(TAG, "Outgoing call started")
             outgoingEstablished = true
             outgoingListener?.callSessionInitiated(outgoingProfile ?: ImsCallProfile())
         }
-        sipHandler.onCancelledCall = cancelled@{ param: Object, s: String, map: Map<String, String> ->
+        handler.onCancelledCall = cancelled@{ param: Object, s: String, map: Map<String, String> ->
             Rlog.d(TAG, "Cancelling call")
             val statusCode = map["statusCode"]?.toInt() ?: -1
             val mo = outgoingListener
@@ -288,8 +327,9 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
             }
         }
 
+        sipHandler = handler
         imsService.getRegistration(slotId).onRegistering(REGISTRATION_TECH_LTE)
-        sipHandler.getVolteNetwork()
+        handler.getVolteNetwork()
     }
 
     override fun onFeatureRemoved() {
