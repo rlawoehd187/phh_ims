@@ -149,7 +149,11 @@ class SipHandler(val ctxt: Context) {
     private val user = if (domainOverride != null) "$imsi@$realm" else isimImpi ?: "$imsi@$realm"
     // KT knows its subscribers by their number (010...) and has an ISIM without identities on
     // some cards. It authenticates the one made of the IMSI, but then fails the REGISTER with 500.
-    private val numberUser = if (mcc + mnc == "450008" && isimImpu == null) nationalNumber() else null
+    // SKT takes the REGISTER of the IMSI, but then sends the incoming calls over 3G; its stock
+    // terminals register the number as well.
+    private val numberUser =
+        if ((mcc + mnc == "450008" || mcc + mnc == "450005") && isimImpu == null) nationalNumber()
+        else null
     // public identity, without the sip: scheme
     private val publicUser =
         if (domainOverride != null && isimImpu != null)
