@@ -221,6 +221,29 @@ class SipHandler(val ctxt: Context) {
         return lastPani ?: "3GPP-E-UTRAN-FDD"
     }
 
+    // getAllCellInfo() only gives what the framework got the last time somebody asked, which
+    // may be another cell, or nothing when the radio was off then
+    @SuppressLint("MissingPermission")
+    private fun freshCellInfo(tm: TelephonyManager): List<android.telephony.CellInfo> {
+        val answer = java.util.concurrent.CompletableFuture<List<android.telephony.CellInfo>>()
+        try {
+            tm.requestCellInfoUpdate(java.util.concurrent.Executor { it.run() },
+                object : TelephonyManager.CellInfoCallback() {
+                    override fun onCellInfo(cellInfo: MutableList<android.telephony.CellInfo>) {
+                        answer.complete(cellInfo)
+                    }
+                    override fun onError(errorCode: Int, detail: Throwable?) {
+                        answer.complete(emptyList())
+                    }
+                })
+            val cells = answer.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            if (cells.isNotEmpty()) return cells
+        } catch (t: Throwable) {
+            Rlog.d(TAG, "No new cell info", t)
+        }
+        return tm.getAllCellInfo().orEmpty()
+    }
+
     // Access network of the serving LTE cell (TS 24.229 7.2A.4), like the stock terminals:
     // SKT locates the callers of 114 and the like with it, and some networks only
     // terminate the calls over IMS for terminals they know are on LTE
@@ -807,7 +830,7 @@ class SipHandler(val ctxt: Context) {
     fun register(_writer: OutputStream? = null, unregisterAll: Boolean = false) {
         val tm = ctxt.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
 
-        val cellInfoList = tm.getAllCellInfo()
+        val cellInfoList = freshCellInfo(tm)
         val pani = currentPani(cellInfoList)
         if (pani != null) lastPani = pani
         for(cell in cellInfoList) {
