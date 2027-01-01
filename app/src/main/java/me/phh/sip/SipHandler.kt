@@ -426,36 +426,66 @@ class SipHandler(val ctxt: Context) {
         Rlog.d(TAG, "Src port is ${socket.gLocalPort()}, TCP server port is ${serverSocket.localPort}, UDP server port is ${serverSocketUdp.localPort}")
         updateCommonHeaders(plainSocket)
         register(plainSocket.gWriter())
-        val plainRegReply =
+        val plainUdpReader by lazy { serverSocketUdp.gReader() }
+        fun plainReply(): SipMessage? =
             if (plainSocket is SipConnectionTcp) {
                 plainSocket.gReader().parseMessage()
             } else {
                 // In some IMS servers, in UDP send mode, message might come back to plainSocket or to serverSocketUdp
                 when (waitUdpReply(listOf(serverSocketUdp.getChannel(), plainSocket.getChannel()))) {
-                    0 -> serverSocketUdp.gReader().parseMessage()
+                    0 -> plainUdpReader.parseMessage()
                     1 -> plainSocket.gReader().parseMessage()
-                    else -> {
-                        reconnectLater("No reply to the initial REGISTER")
-                        return
-                    }
+                    else -> null
                 }
-
             }
-        Rlog.d(TAG, "Received $plainRegReply")
-        plainSocket.close()
-        if (plainRegReply !is SipResponse || plainRegReply.statusCode != 401) {
-            Rlog.w(TAG, "Didn't get expected response from initial register, aborting")
-            imsFailureCallback?.invoke()
-            return
+
+        var plainRegReply = plainReply()
+        var akaResult: SipAkaResult? = null
+        var wwwAuthenticateParams = emptyMap<String, String?>()
+        var nonceB64 = ""
+        var synced = false
+        lateinit var challenge: SipResponse
+        while (akaResult == null) {
+            if (plainRegReply == null) {
+                reconnectLater("No reply to the initial REGISTER")
+                return
+            }
+            Rlog.d(TAG, "Received $plainRegReply")
+            if (plainRegReply !is SipResponse || plainRegReply.statusCode != 401) {
+                plainSocket.close()
+                Rlog.w(TAG, "Didn't get expected response from initial register, aborting")
+                imsFailureCallback?.invoke()
+                return
+            }
+
+            val (type, params) = plainRegReply.headers["www-authenticate"]!![0].getAuthValues()
+            require(type == "Digest")
+            val nonce = params["nonce"]!!
+            if (nonce == nonceB64) {
+                // The reply to a REGISTER we sent twice
+                plainRegReply = plainReply()
+                continue
+            }
+            challenge = plainRegReply
+            wwwAuthenticateParams = params
+            nonceB64 = nonce
+
+            Rlog.d(TAG, "Requesting AKA challenge")
+            try {
+                akaResult = sipAkaChallenge(telephonyManager, nonceB64)
+            } catch (e: SipAkaSyncException) {
+                // Once is enough for the network to take the sequence number of the SIM
+                if (synced) throw e
+                synced = true
+                Rlog.w(TAG, "The SIM is out of sync with the network, sending it the AUTS")
+                akaDigest = sipAkaSyncDigest(user = user, realm = realm, uri = "sip:$realm",
+                    nonceB64 = nonceB64, opaque = params["opaque"], auts = e.auts)
+                register(plainSocket.gWriter())
+                akaDigest = emptyAkaDigest
+                plainRegReply = plainReply()
+            }
         }
-
-        val (wwwAuthenticateType, wwwAuthenticateParams) =
-            plainRegReply.headers["www-authenticate"]!![0].getAuthValues()
-        require(wwwAuthenticateType == "Digest")
-        val nonceB64 = wwwAuthenticateParams["nonce"]!!
-
-        Rlog.d(TAG, "Requesting AKA challenge")
-        val akaResult = sipAkaChallenge(telephonyManager, nonceB64)
+        plainSocket.close()
         akaDigest =
             if(requireNonsessAka || wwwAuthenticateParams["qop"] == null)
                 SipAkaDigest(
@@ -480,8 +510,8 @@ class SipHandler(val ctxt: Context) {
 
         var portS = pcscfPort
         // Check if there is a security-server header in the reply
-        if(plainRegReply.headers.containsKey("security-server")) {
-            val securityServer = plainRegReply.headers["security-server"]!!
+        if(challenge.headers.containsKey("security-server")) {
+            val securityServer = challenge.headers["security-server"]!!
             commonHeaders += ("security-verify" to securityServer)
             registerHeaders += ("security-verify" to securityServer)
             val supported_alg = listOf("hmac-sha-1-96", "hmac-md5-96")

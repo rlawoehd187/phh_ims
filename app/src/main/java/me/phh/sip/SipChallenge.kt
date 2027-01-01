@@ -10,6 +10,10 @@ var useIsimForAka = false
 
 data class SipAkaResult(val res: ByteArray, val ck: ByteArray, val ik: ByteArray)
 
+// The sequence number of the network is out of the range of the SIM, which gave the AUTS to
+// synchronize it again (TS 33.102 6.3.5)
+class SipAkaSyncException(val auts: ByteArray) : Exception("AKA sequence number out of sync")
+
 private const val TAG = "PHH SipChallenge"
 
 fun sipAkaChallenge(tm: TelephonyManager, nonceB64: String): SipAkaResult {
@@ -43,6 +47,10 @@ fun sipAkaChallenge(tm: TelephonyManager, nonceB64: String): SipAkaResult {
             challenge
         )
     val response = Base64.decode(responseB64, Base64.DEFAULT)
+    if (response[0] == (0xdc).toByte()) {
+        val autsLen = response[1].toInt()
+        throw SipAkaSyncException(response.copyOfRange(2, 2 + autsLen))
+    }
     if (response[0] != (0xdb).toByte()) {
         Rlog.d(TAG, "AKA challenge from SIP failed")
         throw Exception("AKA Challenge from SIP failed")
@@ -99,6 +107,18 @@ data class SipAkaDigestSess(
     override fun toString(): String =
         """Digest username="$user",realm="$realm",nonce="$nonceB64",uri="$uri",response="$digest",algorithm=AKAv1-MD5,cnonce="$cnonce",qop=auth,nc=$nonceCount""" +
             (if (opaque != null) ",opaque=$opaque" else "")
+}
+
+// RFC 3310 3.4: the answer to a challenge that is out of sync carries the AUTS and is computed
+// with an empty password
+fun sipAkaSyncDigest(user: String, realm: String, uri: String, nonceB64: String, opaque: String?,
+                     auts: ByteArray): String {
+    val h1 = "$user:$realm:".toByteArray().toMD5()
+    val h2 = "REGISTER:$uri".toMD5()
+    val digest = "$h1:$nonceB64:$h2".toMD5()
+    val autsB64 = Base64.encodeToString(auts, Base64.NO_WRAP)
+    return """Digest username="$user",realm="$realm",nonce="$nonceB64",uri="$uri",response="$digest",algorithm=AKAv1-MD5,auts="$autsB64"""" +
+        (if (opaque != null) ",opaque=$opaque" else "")
 }
 
 data class SipAkaDigest(
