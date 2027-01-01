@@ -147,16 +147,35 @@ class SipHandler(val ctxt: Context) {
         }
     private val realm = domainOverride ?: isimDomain ?: "ims.mnc$mnc.mcc$mcc.3gppnetwork.org"
     private val user = if (domainOverride != null) "$imsi@$realm" else isimImpi ?: "$imsi@$realm"
+    // KT knows its subscribers by their number (010...) and has an ISIM without identities on
+    // some cards. It authenticates the one made of the IMSI, but then fails the REGISTER with 500.
+    private val numberUser = if (mcc + mnc == "450008" && isimImpu == null) nationalNumber() else null
     // public identity, without the sip: scheme
     private val publicUser =
         if (domainOverride != null && isimImpu != null)
             isimImpu.removePrefix("sip:").substringBefore("@") + "@" + realm
-        else isimImpu?.removePrefix("sip:") ?: user
-    // user part of the contact: the public one when it comes from the ISIM, like the stock terminals
-    private val contactUser = if (isimImpu != null) publicUser.substringBefore("@") else imsi
+        else isimImpu?.removePrefix("sip:") ?: numberUser?.let { "$it@$realm" } ?: user
+    // user part of the contact: the public one unless it is the IMSI, like the stock terminals
+    private val contactUser = if (isimImpu != null || numberUser != null) publicUser.substringBefore("@") else imsi
     init {
         useIsimForAka = isimImpi != null
-        Rlog.d(TAG, "Identities from the ${if (isimImpi != null) "ISIM" else "IMSI"}")
+        Rlog.d(TAG, "Identities from the ${if (isimImpi != null) "ISIM" else "IMSI"}" +
+            if (numberUser != null) ", the public one from the number" else "")
+    }
+
+    // The number of the SIM as dialed within Korea, null when the card does not have it
+    @SuppressLint("MissingPermission")
+    private fun nationalNumber(): String? {
+        val number = try { isimTm.line1Number } catch (t: Throwable) {
+            Rlog.w(TAG, "Could not read the number of the SIM", t)
+            null
+        }
+        val digits = number?.filter { it.isDigit() }.orEmpty()
+        return when {
+            digits.startsWith("82") -> "0" + digits.removePrefix("82")
+            digits.startsWith("0") -> digits
+            else -> null
+        }
     }
     private val emptyAkaDigest =
         """Digest username="$user",realm="$realm",nonce="",uri="sip:$realm",response="",algorithm=AKAv1-MD5"""
