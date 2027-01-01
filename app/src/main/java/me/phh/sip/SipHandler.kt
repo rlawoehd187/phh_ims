@@ -1748,6 +1748,9 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                 )
             pendingInvite = msg
             cancelRequested.set(false)
+            // The RSeq whose PRACK got its answer, and the 200 OK of the INVITE
+            var prackedRseq: String? = null
+            var answer: SipResponse? = null
             setResponseCallback(msg.headers["call-id"]!![0]) { r: SipResponse ->
                 var resp = r
                 var cseq = resp.headers["cseq"]!![0]
@@ -1755,13 +1758,20 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                 var rseqHandled = false
                 // If we stopped our process to PRACK a response, start again processing it
                 if (cseq.contains("PRACK")) {
-                    resp = respInFlight!!
+                    resp = respInFlight ?: return@setResponseCallback false
                     respInFlight = null
+                    prackedRseq = resp.headers["rseq"]?.get(0)
                     cseq = resp.headers["cseq"]!![0]
                     rseqHandled = true
                 }
 
                 if (cseq.contains("ACK")) return@setResponseCallback  false
+
+                // RFC 3262 4: discard the retransmissions of a response we already did PRACK (SKT)
+                if (!rseqHandled && prackedRseq != null && resp.headers["rseq"]?.get(0) == prackedRseq) {
+                    Rlog.d(TAG, "Got ${resp.statusCode} with RSeq $prackedRseq again, dropping it")
+                    return@setResponseCallback false
+                }
 
                 if (cseq.contains("INVITE") && (resp.statusCode == 200 || resp.statusCode == 202)) {
                     // TODO Send UI that call started
@@ -1791,6 +1801,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                     Rlog.d(TAG, "Sending $msg2")
                     synchronized(sigWriter) { sigWriter.write(msg2.toByteArray()) }
                     pendingInvite = null
+                    answer = resp
                     currentCall?.let {
                         currentCall = it.copy(remoteTarget = remoteTarget, routeSet = routeSet,
                             localTo = newFrom, remoteFrom = newTo)
@@ -1806,7 +1817,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                     Rlog.d(TAG, "Invite got SUCCESS")
                 } else {
                     Rlog.d(TAG, "Invite got status ${resp.statusCode} = ${resp.statusString}")
-                    if (resp.statusCode == 180 || resp.statusCode == 183) onOutgoingProgress?.invoke()
+                    if ((resp.statusCode == 180 || resp.statusCode == 183) && answer == null) onOutgoingProgress?.invoke()
                     if(resp.statusCode >= 300) {
                         pendingInvite = null
                         // RFC 3261 17.1.1.3: ACK a failure in the INVITE transaction (same branch and route)
@@ -1881,12 +1892,14 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                     // The answer tells which AMR payload format the remote picked
                     octetAligned = wideband || offerOctetAligned || respFmtp?.contains("octet-align=1") == true,
                 )
-                if (resp.statusCode == 200 && resp.headers["cseq"]!![0].contains("INVITE")) {
+                // Also when this is a 183 whose PRACK was answered after the 200 OK: without the
+                // dialog there is no BYE, and the network keeps the call up
+                answer?.let {
                     currentCall = currentCall!!.copy(
-                        remoteTarget = resp.headers["contact"]?.get(0)?.let { extractDestinationFromContact(it) },
-                        routeSet = resp.headers["record-route"].orEmpty().reversed(),
-                        localTo = resp.headers["from"]!![0],
-                        remoteFrom = resp.headers["to"]!![0])
+                        remoteTarget = it.headers["contact"]?.get(0)?.let { c -> extractDestinationFromContact(c) } ?: to,
+                        routeSet = it.headers["record-route"].orEmpty().reversed(),
+                        localTo = it.headers["from"]!![0],
+                        remoteFrom = it.headers["to"]!![0])
                 }
 
                 // This isn't the answer to our INVITE, but to our later precondition UPDATE
