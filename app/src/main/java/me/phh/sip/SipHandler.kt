@@ -1165,7 +1165,7 @@ a=sendrecv
             encoder.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             encoder.start()
 
-            while(!callStarted.get()) {
+            while (!callStarted.get() && !callStopped.get()) {
                 val timestamp = sequenceNumber * format.samplesPerFrame
                 Thread.sleep(20)
                 val rtpHeader = listOf(
@@ -1182,6 +1182,13 @@ a=sendrecv
                     DatagramPacket(buf, buf.size, call.rtpRemoteAddr, call.rtpRemotePort)
                 call.rtpSocket.send(dgramPacket)
                 sequenceNumber++
+            }
+
+            // Given up before it was answered
+            if (callStopped.get()) {
+                encoder.stop()
+                encoder.release()
+                return@thread
             }
 
             // DANGER: Don't open the mic before the user acknowledged opening the call!
