@@ -58,6 +58,17 @@ class PhhImsService : ImsService() {
         }
         return feature
     }
+    // What telephony calls when the user turns VoLTE on and off
+    override fun enableIms(slotId: Int) {
+        Rlog.d(TAG, "enableIms $slotId")
+        mmTelFeature?.setImsEnabled(true)
+    }
+
+    override fun disableIms(slotId: Int) {
+        Rlog.d(TAG, "disableIms $slotId")
+        mmTelFeature?.setImsEnabled(false)
+    }
+
     override fun createRcsFeature(slotId: Int): RcsFeature? {
         Rlog.d(TAG, "createRcsFeature")
         return null

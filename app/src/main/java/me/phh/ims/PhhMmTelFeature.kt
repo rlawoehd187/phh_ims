@@ -74,10 +74,10 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                 outgoingProfile = profile
                 outgoingEstablished = false
                 val handler = sipHandler
-                if (handler == null) {
+                if (handler == null || !handler.isRegistered) {
                     outgoingListener = null
                     mListener.callSessionInitiatedFailed(
-                        ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED, 0, "No SIM"))
+                        ImsReasonInfo(ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED, 0, "Not registered"))
                     return
                 }
                 handler.call(callee)
@@ -152,6 +152,12 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
     override fun onFeatureReady() {
         Rlog.d(TAG, "$slotId onFeatureReady")
         startSip()
+    }
+
+    @Volatile private var imsEnabled = true
+    fun setImsEnabled(enabled: Boolean) {
+        imsEnabled = enabled
+        sipHandler?.setEnabled(enabled)
     }
 
     private fun simReady(imsService: PhhImsService): Boolean {
@@ -301,7 +307,10 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
                     val reason = when (statusCode) {
                         // 380 Alternative Service: the network wants the call on CS (SKT 114...),
                         // the framework dials it again there
-                        380 -> ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
+                        380,
+                        // So it does when IMS does not work: not registered there any more, no
+                        // reply, or an error of the servers
+                        403, 408, 500, 503, 504 -> ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
                         486, 600 -> ImsReasonInfo.CODE_SIP_BUSY
                         480 -> ImsReasonInfo.CODE_SIP_TEMPRARILY_UNAVAILABLE
                         404, 484 -> ImsReasonInfo.CODE_SIP_NOT_FOUND
@@ -328,6 +337,7 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
         }
 
         sipHandler = handler
+        handler.setEnabled(imsEnabled)
         imsService.getRegistration(slotId).onRegistering(REGISTRATION_TECH_LTE)
         handler.getVolteNetwork()
     }

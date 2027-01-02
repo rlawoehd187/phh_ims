@@ -36,6 +36,7 @@ private data class smsHeaders(
 class SipHandler(val ctxt: Context) {
     companion object {
         private const val TAG = "PHH SipHandler"
+        private const val INVITE_REPLY_MS = 6000L
     }
 
     val myHandler = Handler(HandlerThread("PhhMmTelFeature").apply { start() }.looper)
@@ -108,11 +109,6 @@ class SipHandler(val ctxt: Context) {
             if (ccm.getConfigForSubId(subId)?.getBoolean(key) != true) {
                 Rlog.d(TAG, "Enabling $key for sub $subId")
                 ccm.overrideConfig(subId, android.os.PersistableBundle().apply { putBoolean(key, true) }, true)
-            }
-            val mmTel = android.telephony.ims.ImsMmTelManager.createForSubscriptionId(subId)
-            if (!mmTel.isAdvancedCallingSettingEnabled) {
-                Rlog.d(TAG, "Enabling the advanced calling setting for sub $subId")
-                mmTel.setAdvancedCallingSettingEnabled(true)
             }
         } catch (t: Throwable) {
             Rlog.w(TAG, "Could not enable VoLTE in the carrier config", t)
@@ -306,6 +302,11 @@ class SipHandler(val ctxt: Context) {
     private var requestCallbacks: Map<SipMethod, ((SipRequest) -> Int)> = mapOf()
     private var responseCallbacks: Map<String, ((SipResponse) -> Boolean)> = mapOf()
     @Volatile private var imsReady = false
+    val isRegistered get() = imsReady
+    @Volatile private var turnedOff = false
+    @Volatile private var unregistered = false
+    // Of the REGISTER that refresh the registration
+    @Volatile private var registerReplies = 0
     var imsReadyCallback: (() -> Unit)? = null
     var imsFailureCallback: (() -> Unit)? = null
     var onSmsReceived: ((Int, String, ByteArray) -> Unit)? = null
@@ -393,6 +394,12 @@ class SipHandler(val ctxt: Context) {
 
     var abandonnedBecauseOfNoPcscf = false
     fun connect() {
+        if (turnedOff) {
+            Rlog.d(TAG, "IMS is off, not registering")
+            unregistered = true
+            imsFailureCallback?.invoke()
+            return
+        }
         abandonnedBecauseOfNoPcscf = false
         Rlog.d(TAG, "Trying to connect to SIP server")
         val lp = connectivityManager.getLinkProperties(network)
@@ -744,8 +751,10 @@ class SipHandler(val ctxt: Context) {
                     Rlog.d(TAG, "IMS network unavailable")
                 }
 
-                override fun onLost(network: Network) {
+                override fun onLost(_network: Network) {
                     Rlog.d(TAG, "IMS network lost")
+                    // Telephony has to know, it makes the calls on CS then
+                    if (this@SipHandler::network.isInitialized && _network == network) registrationLost()
                 }
 
                 override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
@@ -831,7 +840,7 @@ class SipHandler(val ctxt: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun register(_writer: OutputStream? = null, unregisterAll: Boolean = false) {
+    fun register(_writer: OutputStream? = null, unregisterAll: Boolean = false, unregister: Boolean = false) {
         val tm = ctxt.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
 
         val cellInfoList = freshCellInfo(tm)
@@ -885,9 +894,9 @@ class SipHandler(val ctxt: Context) {
                 //"sip:lte-lguplus.co.kr",
                 registerHeaders +
                     """
-                    Expires: ${if (unregisterAll) 0 else 600000}
+                    Expires: ${if (unregisterAll || unregister) 0 else 600000}
                     Cseq: $registerCounter REGISTER
-                    Contact: ${if (unregisterAll) "*" else contact}
+                    Contact: ${if (unregisterAll) "*" else if (unregister) contact.replace("expires=600000", "expires=0") else contact}
                     Supported: path, gruu, sec-agree
                     Allow: INVITE, ACK, CANCEL, BYE, UPDATE, REFER, NOTIFY, MESSAGE, PRACK, OPTIONS
                     Authorization: $akaDigest
@@ -906,8 +915,56 @@ class SipHandler(val ctxt: Context) {
 
     // Nothing to refresh, and no socket to send on, before the first registration
     fun refreshRegistration() {
-        if (imsReady) register()
-        else Rlog.d(TAG, "Not registered yet, nothing to refresh")
+        if (!imsReady) {
+            Rlog.d(TAG, "Not registered yet, nothing to refresh")
+            return
+        }
+        val replies = registerReplies
+        register()
+        // Without a reply, the calls would go to a registration that is gone
+        Thread.sleep(32000L)
+        if (imsReady && registerReplies == replies) restart("No reply to the REGISTER that refreshes")
+    }
+
+    // VoLTE got turned off. As long as the network has the registration, it sends the calls
+    // there and does not page the phone on CS.
+    fun setEnabled(enabled: Boolean) {
+        if (turnedOff == !enabled) return
+        turnedOff = !enabled
+        Rlog.d(TAG, "IMS turned ${if (enabled) "on" else "off"}")
+        if (!enabled) {
+            if (imsReady) thread { unregister() }
+        } else if (unregistered) {
+            restart("IMS is on again")
+        }
+    }
+
+    private fun unregister() {
+        unregistered = true
+        try {
+            register(unregister = true)
+        } catch (t: Throwable) {
+            Rlog.e(TAG, "Failed to unregister", t)
+        }
+        registrationLost()
+    }
+
+    private fun registrationLost() {
+        imsReady = false
+        imsFailureCallback?.invoke()
+        if (pendingInvite != null && !callStarted.get()) abandonInvite("The IMS network is gone")
+        else if (callStarted.get() && !callStopped.getAndSet(true)) onCancelledCall?.invoke(Object(), "", emptyMap())
+    }
+
+    // Registers from scratch: telephony binds the service again
+    private fun restart(why: String) {
+        if (callStarted.get() && !callStopped.get()) {
+            Rlog.w(TAG, "$why, during a call")
+            return
+        }
+        Rlog.w(TAG, "$why, restarting")
+        registrationLost()
+        android.os.Process.killProcess(android.os.Process.myPid())
     }
 
     private fun resendRegister() {
@@ -960,9 +1017,16 @@ class SipHandler(val ctxt: Context) {
     }
 
     fun registerCallback(response: SipResponse): Boolean {
-        // once we get there all register must be successful
-        // on failure just abort thread, ims will restart
-        require(response.statusCode == 200)
+        registerReplies++
+        if (unregistered) {
+            Rlog.d(TAG, "Unregistered: ${response.statusCode}")
+            return false
+        }
+        if (response.statusCode < 200) return false
+        if (response.statusCode != 200) {
+            restart("The network did not refresh the registration: ${response.statusCode}")
+            return false
+        }
 
         val r =  Regex("lr;[^>]*")
         val route =
@@ -1036,6 +1100,7 @@ class SipHandler(val ctxt: Context) {
         }*/
         imsReadyCallback?.invoke()
         imsReady = true
+        if (turnedOff) thread { unregister() }
         return true
     }
 
@@ -1482,6 +1547,7 @@ a=sendrecv
 
     // The INVITE of the outgoing call until it gets a final answer, to CANCEL it
     @Volatile var pendingInvite: SipRequest? = null
+    @Volatile private var abandonedInvite: SipRequest? = null
     val cancelRequested = AtomicBoolean(false)
 
     private fun sendBye(call: Call) {
@@ -1499,23 +1565,38 @@ a=sendrecv
         thread { synchronized(sigWriter) { sigWriter.write(msg.toByteArray()) } }
     }
 
+    private fun sendCancel(invite: SipRequest) {
+        // RFC 3261 9.1: same Request-URI, Call-ID, From, To, CSeq number and Via as the INVITE
+        val cancelHeaders = mapOf(
+            "via" to invite.headers["via"]!!,
+            "max-forwards" to listOf("70"),
+            "from" to invite.headers["from"]!!,
+            "to" to invite.headers["to"]!!,
+            "call-id" to invite.headers["call-id"]!!,
+            "cseq" to listOf("${invite.headers["cseq"]!![0].split(" ")[0]} CANCEL"),
+        ) + (invite.headers["route"]?.let { mapOf("route" to it) } ?: emptyMap())
+        val msg = SipRequest(SipMethod.CANCEL, invite.destination, cancelHeaders)
+        Rlog.d(TAG, "Sending $msg")
+        thread { synchronized(sigWriter) { sigWriter.write(msg.toByteArray()) } }
+    }
+
+    // Gives the call up as if the network had answered 408, for telephony to make it on CS.
+    // The callback of the INVITE ends what the network may still make of it.
+    private fun abandonInvite(why: String) {
+        if (cancelRequested.getAndSet(true)) return
+        Rlog.w(TAG, "$why, giving up the call")
+        abandonedInvite = pendingInvite
+        pendingInvite = null
+        callStopped.set(true)
+        onCancelledCall?.invoke(Object(), "", mapOf("statusCode" to "408", "statusString" to why))
+    }
+
     fun terminateCall() {
         val call = currentCall
         val invite = pendingInvite
         if (!callStarted.get() && invite != null) {
-            // RFC 3261 9.1: same Request-URI, Call-ID, From, To, CSeq number and Via as the INVITE
             cancelRequested.set(true)
-            val cancelHeaders = mapOf(
-                "via" to invite.headers["via"]!!,
-                "max-forwards" to listOf("70"),
-                "from" to invite.headers["from"]!!,
-                "to" to invite.headers["to"]!!,
-                "call-id" to invite.headers["call-id"]!!,
-                "cseq" to listOf("${invite.headers["cseq"]!![0].split(" ")[0]} CANCEL"),
-            ) + (invite.headers["route"]?.let { mapOf("route" to it) } ?: emptyMap())
-            val msg = SipRequest(SipMethod.CANCEL, invite.destination, cancelHeaders)
-            Rlog.d(TAG, "Sending $msg")
-            thread { synchronized(sigWriter) { sigWriter.write(msg.toByteArray()) } }
+            sendCancel(invite)
         } else if (call != null && callStarted.get() && !callStopped.get()) {
             sendBye(call)
         }
@@ -1754,9 +1835,19 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
             // The RSeq whose PRACK got its answer, and the 200 OK of the INVITE
             var prackedRseq: String? = null
             var answer: SipResponse? = null
+            val replied = AtomicBoolean(false)
+            val lateCancel = AtomicBoolean(false)
             setResponseCallback(msg.headers["call-id"]!![0]) { r: SipResponse ->
                 var resp = r
                 var cseq = resp.headers["cseq"]!![0]
+
+                replied.set(true)
+                // Too late, the call is on CS now. A 200 OK gets its ACK and a BYE below.
+                val abandoned = abandonedInvite === msg
+                if (abandoned && resp.statusCode < 200) {
+                    if (lateCancel.compareAndSet(false, true)) sendCancel(msg)
+                    return@setResponseCallback false
+                }
 
                 var rseqHandled = false
                 // If we stopped our process to PRACK a response, start again processing it
@@ -1803,6 +1894,13 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                         )
                     Rlog.d(TAG, "Sending $msg2")
                     synchronized(sigWriter) { sigWriter.write(msg2.toByteArray()) }
+                    if (abandoned) {
+                        // currentCall is the one before
+                        val bye = SipRequest(SipMethod.BYE, remoteTarget, ackHeaders + ("cseq" to listOf("${cseq + 1} BYE")))
+                        Rlog.d(TAG, "Sending $bye")
+                        synchronized(sigWriter) { sigWriter.write(bye.toByteArray()) }
+                        return@setResponseCallback true
+                    }
                     pendingInvite = null
                     answer = resp
                     currentCall?.let {
@@ -1840,6 +1938,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                         synchronized(sigWriter) { sigWriter.write(failAck.toByteArray()) }
                     }
                     if(resp.statusCode >= 300) {
+                        if (abandoned) return@setResponseCallback true
                         // Stop the media threads started on 183
                         callStopped.set(true)
                         onCancelledCall?.invoke(Object(), "",
@@ -2016,6 +2115,9 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
             }
             Rlog.d(TAG, "Sending $msg")
             synchronized(sigWriter) { sigWriter.write(msg.toByteArray()) }
+            // The network says at least 100 Trying at once, when it gets the INVITE
+            Thread.sleep(INVITE_REPLY_MS)
+            if (!replied.get() && pendingInvite === msg) abandonInvite("No reply to the INVITE")
         }
     }
 
