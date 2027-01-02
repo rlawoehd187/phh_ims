@@ -304,13 +304,14 @@ class PhhMmTelFeature(val slotId: Int) : PhhMmTelFeatureProtected(slotId) {
             if (mo != null) {
                 outgoingListener = null
                 if (statusCode >= 300 && !outgoingEstablished) {
-                    val reason = when (statusCode) {
+                    // So it does when IMS does not work: not registered there any more, no reply,
+                    // or an error of the servers. Not once it rang, that would call twice.
+                    val imsFailed = statusCode in listOf(403, 408, 500, 503, 504) &&
+                        map["progressed"] != "true" && handler.hasCs
+                    val reason = if (imsFailed) ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED else when (statusCode) {
                         // 380 Alternative Service: the network wants the call on CS (SKT 114...),
                         // the framework dials it again there
-                        380,
-                        // So it does when IMS does not work: not registered there any more, no
-                        // reply, or an error of the servers
-                        403, 408, 500, 503, 504 -> ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
+                        380 -> ImsReasonInfo.CODE_LOCAL_CALL_CS_RETRY_REQUIRED
                         486, 600 -> ImsReasonInfo.CODE_SIP_BUSY
                         480 -> ImsReasonInfo.CODE_SIP_TEMPRARILY_UNAVAILABLE
                         404, 484 -> ImsReasonInfo.CODE_SIP_NOT_FOUND

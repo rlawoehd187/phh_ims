@@ -303,6 +303,8 @@ class SipHandler(val ctxt: Context) {
     private var responseCallbacks: Map<String, ((SipResponse) -> Boolean)> = mapOf()
     @Volatile private var imsReady = false
     val isRegistered get() = imsReady
+    // LG U+ has LTE only
+    val hasCs get() = mcc + mnc != "450006"
     @Volatile private var turnedOff = false
     @Volatile private var unregistered = false
     // Of the REGISTER that refresh the registration
@@ -393,6 +395,51 @@ class SipHandler(val ctxt: Context) {
     }
 
     var abandonnedBecauseOfNoPcscf = false
+    /*
+     * SKT takes a second registration from scratch on the same IMS PDN with a 200 OK, but the
+     * calls to the phone do not arrive any more, neither here nor on CS, until the next attach.
+     * It happens when the service restarts, or when the user turns VoLTE off and on. The PDN is
+     * the one of the attach: the modem keeps it when we release the network, so only the radio
+     * going off and on gets a new one. Refreshing a registration is fine.
+     */
+    private val attachPrefs by lazy {
+        ctxt.createDeviceProtectedStorageContext().getSharedPreferences("attach", Context.MODE_PRIVATE)
+    }
+    private val bootCount get() = android.provider.Settings.Global.getInt(
+        ctxt.contentResolver, android.provider.Settings.Global.BOOT_COUNT, 0)
+    @Volatile private var networkLost = false
+
+    private fun rememberAddress() {
+        attachPrefs.edit().putString("address", localAddr.hostAddress).putInt("boot", bootCount).commit()
+    }
+
+    private fun needsNewAttach(): Boolean {
+        if (mcc + mnc != "450005") return false
+        if (attachPrefs.getInt("boot", -1) != bootCount) return false
+        if (attachPrefs.getString("address", null) != localAddr.hostAddress) return false
+        // Not over and over, if the service keeps restarting
+        val last = attachPrefs.getLong("time", 0)
+        val now = android.os.SystemClock.elapsedRealtime()
+        return last == 0L || now < last || now - last > 120000L
+    }
+
+    private fun attachAgain() {
+        val tm = ctxt.getSystemService(TelephonyManager::class.java).createForSubscriptionId(subId)
+        while (tm.callState != TelephonyManager.CALL_STATE_IDLE) Thread.sleep(2000)
+        if (networkLost) return
+        Rlog.w(TAG, "Registered on this IMS PDN before, getting a new one")
+        attachPrefs.edit().remove("address").putLong("time", android.os.SystemClock.elapsedRealtime()).commit()
+        try {
+            tm.setRadioPower(false)
+            Thread.sleep(4000)
+        } finally {
+            tm.setRadioPower(true)
+        }
+        // The new network restarts us. If this one stayed, register on it all the same.
+        Thread.sleep(30000)
+        if (!networkLost) connect()
+    }
+
     fun connect() {
         if (turnedOff) {
             Rlog.d(TAG, "IMS is off, not registering")
@@ -453,6 +500,11 @@ class SipHandler(val ctxt: Context) {
 
         localAddr = lp.linkAddresses.map { it.address }.sortedBy { if(it is Inet6Address) 0 else 1 }.first()
         pcscfAddr = pcscf
+
+        if (needsNewAttach()) {
+            attachAgain()
+            return
+        }
 
         Rlog.w(TAG, "Connecting with address $localAddr to $pcscfAddr")
 
@@ -661,6 +713,7 @@ class SipHandler(val ctxt: Context) {
             return
         }
         reconnectDelayMs = 30000L
+        if ((regReply as? SipResponse)?.statusCode == 200) rememberAddress()
 
         if (regReply !is SipResponse || regReply.statusCode != 200) {
             Rlog.w(TAG, "Could not connect, aborting SIP")
@@ -754,7 +807,10 @@ class SipHandler(val ctxt: Context) {
                 override fun onLost(_network: Network) {
                     Rlog.d(TAG, "IMS network lost")
                     // Telephony has to know, it makes the calls on CS then
-                    if (this@SipHandler::network.isInitialized && _network == network) registrationLost()
+                    if (this@SipHandler::network.isInitialized && _network == network) {
+                        networkLost = true
+                        registrationLost()
+                    }
                 }
 
                 override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
@@ -1837,6 +1893,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
             var answer: SipResponse? = null
             val replied = AtomicBoolean(false)
             val lateCancel = AtomicBoolean(false)
+            val progressed = AtomicBoolean(false)
             setResponseCallback(msg.headers["call-id"]!![0]) { r: SipResponse ->
                 var resp = r
                 var cseq = resp.headers["cseq"]!![0]
@@ -1918,6 +1975,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                     Rlog.d(TAG, "Invite got SUCCESS")
                 } else {
                     Rlog.d(TAG, "Invite got status ${resp.statusCode} = ${resp.statusString}")
+                    if (resp.statusCode in 101..199) progressed.set(true)
                     if ((resp.statusCode == 180 || resp.statusCode == 183) && answer == null) onOutgoingProgress?.invoke()
                     if(resp.statusCode >= 300) {
                         pendingInvite = null
@@ -1944,6 +2002,7 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
                         onCancelledCall?.invoke(Object(), "",
                             mapOf(
                                 "statusCode" to resp.statusCode.toString(),
+                                "progressed" to progressed.get().toString(),
                                 "statusString" to resp.statusString))
                         // The whole call failed, so drop that call-id
                         return@setResponseCallback true
