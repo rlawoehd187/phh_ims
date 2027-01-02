@@ -918,8 +918,11 @@ class SipHandler(val ctxt: Context) {
     // RFC 3261 17.1.1.2: over UDP, send the request again with the timer doubling from T1
     // up to T2 until Timer F fires. One lost REGISTER or reply blocked the registration for
     // ever before. Returns the index of the readable channel, or -1 if nothing came.
+    // A phone has a T1 of 2 s and a T2 of 16 s, as the radio is slow (3GPP TS 24.229, 7.7):
+    // right after it boots, the replies often take more than the 500 ms of the RFC. SKT then
+    // takes the authenticated REGISTER twice, and the calls to the phone never arrive.
     private fun waitUdpReply(channels: List<java.nio.channels.SelectableChannel>): Int {
-        var timeout = 500L
+        var timeout = 2000L
         var waited = 0L
         while (waited < 32000L) {
             val i = select(channels, timeout)
@@ -927,7 +930,7 @@ class SipHandler(val ctxt: Context) {
             waited += timeout
             Rlog.w(TAG, "No reply to the REGISTER after ${waited}ms, sending it again")
             resendRegister()
-            timeout = minOf(timeout * 2, 4000L)
+            timeout = minOf(timeout * 2, 16000L)
         }
         return -1
     }
