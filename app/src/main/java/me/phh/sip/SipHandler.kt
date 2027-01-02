@@ -75,6 +75,14 @@ class SipHandler(val ctxt: Context) {
         "450006" -> "821080010585" // LG U+
         else -> null
     }
+    // The port the phone registers, a free one when null.
+    // The stock terminals of the three Korean carriers use 5060. SKT drops what it sends to
+    // another port one to two minutes after the last packet from it: the calls did not reach
+    // the phone, while the caller heard it ring.
+    private val contactPort: Int? = when(mcc + mnc) {
+        "450005", "450006", "450008" -> 5060
+        else -> null
+    }
     // KT P-CSCFs take the terminals on 5080, the stock terminals send the TTA user agent
     val pcscfPort = when(mcc + mnc) {
         "450008" -> 5080
@@ -524,9 +532,9 @@ class SipHandler(val ctxt: Context) {
             else
                 SipConnectionUdp(network, pcscfAddr, plainSocket.gLocalAddr())
         serverSocket =
-            SipConnectionTcpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
+            SipConnectionTcpServer(network, pcscfAddr, plainSocket.gLocalAddr(), contactPort ?: (socket.gLocalPort() + 1))
         serverSocketUdp =
-            SipConnectionUdpServer(network, pcscfAddr, plainSocket.gLocalAddr(), socket.gLocalPort() + 1)
+            SipConnectionUdpServer(network, pcscfAddr, plainSocket.gLocalAddr(), contactPort ?: (socket.gLocalPort() + 1))
 
         Rlog.d(TAG, "Src port is ${socket.gLocalPort()}, TCP server port is ${serverSocket.localPort}, UDP server port is ${serverSocketUdp.localPort}")
         updateCommonHeaders(plainSocket)
