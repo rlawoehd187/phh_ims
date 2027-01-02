@@ -2253,8 +2253,11 @@ ${if (offerPrecondition) "a=curr:qos local none\na=curr:qos remote none\na=des:q
             .flatMap { it.split(",") }.map { it.trim().toLowerCase() }
         val peerPrecondition = "precondition" in peerOptions
         val peer100rel = "100rel" in peerOptions
-        // A reliable 183 is only allowed if the caller supports 100rel
-        val hasEarlyMedia = request.headers["p-early-media"]?.isNotEmpty() == true && peer100rel
+        // A reliable 183 is only allowed if the caller supports 100rel. Its SDP makes the network
+        // play what we send in place of the ringback tone, and we send nothing before the answer:
+        // the caller heard the tone stop. So only for the preconditions, whose UPDATE gets the 180.
+        val hasEarlyMedia = request.headers["p-early-media"]?.isNotEmpty() == true && peer100rel &&
+            peerPrecondition
         Rlog.d(TAG, "Caller options $peerOptions, precondition $peerPrecondition, 100rel $peer100rel")
 
         // Wideband if the caller has it, else AMR/8000
